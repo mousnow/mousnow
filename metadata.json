@@ -1,0 +1,5 @@
+{
+  "name": "SAVE 車商會長投票系統",
+  "description": "SAVE 車商會長投票系統，包含前台投票功能與後台管理平台（匯入清單、票數監控、區域統計）。",
+  "requestFramePermissions": []
+}

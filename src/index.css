@@ -1,0 +1,7 @@
+@import "tailwindcss";
+
+@theme {
+  --color-save-blue: #1E60D2;
+  --color-save-yellow: #FFF200;
+  --color-save-dark-blue: #15459B;
+}

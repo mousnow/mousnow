@@ -1,0 +1,53 @@
+{
+  "entities": {
+    "Dealer": {
+      "title": "Dealer",
+      "description": "車商清單",
+      "type": "object",
+      "properties": {
+        "dealerCode": { "type": "string", "description": "車商編號" },
+        "name": { "type": "string", "description": "車商名稱" },
+        "region": { "type": "string", "description": "所屬區域" }
+      },
+      "required": ["dealerCode", "name", "region"]
+    },
+    "Candidate": {
+      "title": "Candidate",
+      "description": "會長候選人",
+      "type": "object",
+      "properties": {
+        "candidateId": { "type": "string", "description": "候選人ID" },
+        "candidateNo": { "type": "string", "description": "號次" },
+        "name": { "type": "string", "description": "候選人" },
+        "region": { "type": "string", "description": "區域" }
+      },
+      "required": ["candidateId", "name", "region"]
+    },
+    "Vote": {
+      "title": "Vote",
+      "description": "投票紀錄",
+      "type": "object",
+      "properties": {
+        "dealerCode": { "type": "string", "description": "投票車商編號" },
+        "candidateId": { "type": "string", "description": "投給的候選人ID" },
+        "voterName": { "type": "string", "description": "填單人姓名" },
+        "timestamp": { "type": "string", "format": "date-time", "description": "投票時間" }
+      },
+      "required": ["dealerCode", "candidateId", "voterName", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/dealers/{dealerCode}": {
+      "schema": "Dealer",
+      "description": "車商清單集合"
+    },
+    "/candidates/{candidateId}": {
+      "schema": "Candidate",
+      "description": "候選人集合"
+    },
+    "/votes/{voteId}": {
+      "schema": "Vote",
+      "description": "投票紀錄集合"
+    }
+  }
+}
