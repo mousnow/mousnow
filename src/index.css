@@ -5,3 +5,8 @@
   --color-save-yellow: #FFF200;
   --color-save-dark-blue: #15459B;
 }
+
+@keyframes progress-stripe {
+  from { background-position: 0 0; }
+  to { background-position: 20px 0; }
+}

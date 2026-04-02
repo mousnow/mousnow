@@ -1,10 +1,62 @@
 import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
-import { collection, query, where, getDocs, addDoc, doc, getDoc, Timestamp } from 'firebase/firestore';
+import { collection, query, where, getDocs, addDoc, doc, getDoc, Timestamp, onSnapshot, setDoc } from 'firebase/firestore';
+import { auth } from '../firebase';
 import { motion, AnimatePresence } from 'motion/react';
 import { CheckCircle2, AlertCircle, Loader2, User, Building2, Send } from 'lucide-react';
 
 const DEADLINE = new Date('2026-04-16T23:59:59').getTime();
+
+enum OperationType {
+  CREATE = 'create',
+  UPDATE = 'update',
+  DELETE = 'delete',
+  LIST = 'list',
+  GET = 'get',
+  WRITE = 'write',
+}
+
+interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId: string | undefined;
+    email: string | null | undefined;
+    emailVerified: boolean | undefined;
+    isAnonymous: boolean | undefined;
+    tenantId: string | null | undefined;
+    providerInfo: {
+      providerId: string;
+      displayName: string | null;
+      email: string | null;
+      photoUrl: string | null;
+    }[];
+  }
+}
+
+function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo: auth.currentUser?.providerData.map(provider => ({
+        providerId: provider.providerId,
+        displayName: provider.displayName,
+        email: provider.email,
+        photoUrl: provider.photoURL
+      })) || []
+    },
+    operationType,
+    path
+  }
+  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
 
 export default function VotingForm() {
   const [dealerCode, setDealerCode] = useState('');
@@ -74,17 +126,25 @@ export default function VotingForm() {
     setShowConfirm(false);
     setLoading(true);
     try {
-      await addDoc(collection(db, 'votes'), {
-        dealerCode: dealerCode.toUpperCase(),
+      console.log(`[Voting] Submitting vote for dealer: ${dealerCode}, candidate: ${selectedCandidate}`);
+      const voteId = dealerCode.toUpperCase();
+      await setDoc(doc(db, 'votes', voteId), {
+        dealerCode: voteId,
         candidateId: selectedCandidate,
         voterName,
         timestamp: Timestamp.now(),
         region: dealer.region
       });
+      console.log(`[Voting] Vote submitted successfully with ID: ${voteId}`);
       setStatus('success');
     } catch (err) {
-      console.error(err);
-      setErrorMessage('提交失敗，請稍後再試');
+      console.error('[Voting] Submission Error:', err);
+      try {
+        handleFirestoreError(err, OperationType.CREATE, 'votes');
+      } catch (firestoreErr) {
+        // The error is already logged in handleFirestoreError
+      }
+      setErrorMessage('提交失敗，請稍後再試。錯誤原因：' + (err instanceof Error ? err.message : '未知錯誤'));
       setStatus('error');
     } finally {
       setLoading(false);

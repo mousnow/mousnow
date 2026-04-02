@@ -33,18 +33,7 @@ export default function App() {
     }
   };
 
-  const handleGoogleLogin = async () => {
-    try {
-      const provider = new GoogleAuthProvider();
-      await signInWithPopup(auth, provider);
-    } catch (err) {
-      console.error(err);
-      alert('Google 登入失敗');
-    }
-  };
-
   const handleLogout = async () => {
-    await signOut(auth);
     setIsAdmin(false);
   };
 
@@ -66,15 +55,6 @@ export default function App() {
           <div className="flex items-center gap-2">
             {isAdmin ? (
               <div className="flex items-center gap-2">
-                {!user && (
-                  <button 
-                    onClick={handleGoogleLogin}
-                    className="flex items-center gap-2 px-3 py-1.5 text-xs font-bold bg-save-yellow text-save-blue border border-save-yellow rounded-lg hover:bg-yellow-400 transition-all shadow-sm"
-                  >
-                    <LogIn size={14} />
-                    Google 授權
-                  </button>
-                )}
                 <button 
                   onClick={handleLogout}
                   className="flex items-center gap-2 px-4 py-2 text-sm font-medium text-white hover:bg-white/10 rounded-lg transition-colors border border-white/20"

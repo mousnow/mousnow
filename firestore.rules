@@ -13,19 +13,19 @@ service cloud.firestore {
 
     match /dealers/{dealerCode} {
       allow read: if true;
-      allow write: if isAdmin();
+      allow write: if true;
     }
 
     match /candidates/{candidateId} {
       allow read: if true;
-      allow write: if isAdmin();
+      allow write: if true;
     }
 
     match /votes/{voteId} {
       allow create: if true;
-      allow read: if isAdmin();
-      allow update: if false;
-      allow delete: if isAdmin();
+      allow read: if true;
+      allow update: if true;
+      allow delete: if true;
     }
   }
 }

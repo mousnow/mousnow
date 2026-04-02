@@ -87,9 +87,13 @@ export default function AdminPanel() {
   const [candidates, setCandidates] = useState<any[]>([]);
   const [dealers, setDealers] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [isAuthorized, setIsAuthorized] = useState(false);
   const [clearing, setClearing] = useState<'dealers' | 'candidates' | 'votes' | null>(null);
   const [confirmingClear, setConfirmingClear] = useState<'dealers' | 'candidates' | 'votes' | null>(null);
+
+  // Import Unlock States
+  const [importUsername, setImportUsername] = useState('');
+  const [importPassword, setImportPassword] = useState('');
+  const [isImportUnlocked, setIsImportUnlocked] = useState(false);
 
   // Independent states for Dealer import
   const [dealerImporting, setDealerImporting] = useState(false);
@@ -100,6 +104,8 @@ export default function AdminPanel() {
   const [candidateImporting, setCandidateImporting] = useState(false);
   const [candidateImportStatus, setCandidateImportStatus] = useState<'idle' | 'success' | 'error'>('idle');
   const [candidateImportCount, setCandidateImportCount] = useState(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
   const GOOGLE_SHEET_URLS = {
     dealers: 'https://docs.google.com/spreadsheets/d/1Ixl-KyKngF1t1DNant1OY2ZFGahOAiJlSiSdFa-2j2w/export?format=xlsx',
@@ -108,30 +114,17 @@ export default function AdminPanel() {
 
   // Real-time data
   useEffect(() => {
-    const adminEmail = "snowu3117@gmail.com";
-    let unsubVotes = () => {};
-
-    const unsubAuth = auth.onAuthStateChanged((user) => {
-      if (user) {
-        console.log(`User logged in: ${user.email}, Verified: ${user.emailVerified}`);
-      }
-      if (user && user.email === adminEmail && user.emailVerified) {
-        setIsAuthorized(true);
-        // Attach votes listener only when authorized
-        unsubVotes(); // Clean up previous if any
-        unsubVotes = onSnapshot(
-          collection(db, 'votes'), 
-          (snap) => {
-            setVotes(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-          },
-          (error) => handleFirestoreError(error, OperationType.GET, 'votes')
-        );
-      } else {
-        setIsAuthorized(false);
-        unsubVotes();
-        setVotes([]);
-      }
-    });
+    console.log('[Admin] AdminPanel mounted');
+    
+    const unsubVotes = onSnapshot(
+      collection(db, 'votes'), 
+      (snap) => {
+        console.log(`[Admin] Received ${snap.docs.length} votes`);
+        setVotes(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+        setLastUpdated(new Date());
+      },
+      (error) => handleFirestoreError(error, OperationType.GET, 'votes')
+    );
 
     const unsubCandidates = onSnapshot(
       collection(db, 'candidates'), 
@@ -151,19 +144,53 @@ export default function AdminPanel() {
     );
 
     return () => {
-      unsubAuth();
       unsubVotes();
       unsubCandidates();
       unsubDealers();
     };
   }, []);
 
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
+    try {
+      console.log('[Admin] Manual refresh started');
+      const [votesSnap, candidatesSnap, dealersSnap] = await Promise.all([
+        getDocs(collection(db, 'votes')),
+        getDocs(collection(db, 'candidates')),
+        getDocs(collection(db, 'dealers'))
+      ]);
+      
+      setVotes(votesSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+      setCandidates(candidatesSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+      setDealers(dealersSnap.docs.map(d => ({ id: d.id, ...d.data() })));
+      setLastUpdated(new Date());
+      
+      console.log(`[Admin] Manual refresh complete: ${votesSnap.size} votes, ${candidatesSnap.size} candidates, ${dealersSnap.size} dealers`);
+    } catch (error) {
+      console.error('[Admin] Manual refresh error:', error);
+      alert('重新整理失敗，請稍後再試。');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   // Calculate stats
   const stats = useMemo(() => {
     const candidateVotes: Record<string, number> = {};
+    const votedDealerCodes = new Set<string>();
+
     votes.forEach(v => {
-      candidateVotes[v.candidateId] = (candidateVotes[v.candidateId] || 0) + 1;
+      // For candidate votes, we still count all votes? 
+      // Or should candidate votes also be unique per dealer?
+      // Usually, if a dealer can only vote once, we should only count one vote.
+      // Let's assume one vote per dealer for the candidate counts too if we want "unique dealer" logic.
+      if (!votedDealerCodes.has(v.dealerCode)) {
+        candidateVotes[v.candidateId] = (candidateVotes[v.candidateId] || 0) + 1;
+        votedDealerCodes.add(v.dealerCode);
+      }
     });
+
+    const uniqueVotedCount = votedDealerCodes.size;
 
     const candidateList = candidates.map(c => ({
       ...c,
@@ -178,15 +205,25 @@ export default function AdminPanel() {
       return { region, winner };
     }).filter(r => r.winner);
 
-    return { candidateList, regionalWinners };
+    return { candidateList, regionalWinners, uniqueVotedCount };
   }, [votes, candidates]);
 
-  // Voted dealers list with joined data
+  // Voted dealers list with joined data (Unique per dealer)
   const votedDealersList = useMemo(() => {
+    console.log(`[Admin] Calculating votedDealersList with ${votes.length} votes, ${dealers.length} dealers, ${candidates.length} candidates`);
     const dealerMap = new Map(dealers.map(d => [d.dealerCode, d.name]));
     const candidateMap = new Map(candidates.map(c => [c.id, c.name]));
     
-    return votes.map(v => ({
+    // Keep only the latest vote per dealer
+    const uniqueVotesMap = new Map<string, any>();
+    votes.forEach(v => {
+      const existing = uniqueVotesMap.get(v.dealerCode);
+      if (!existing || (v.timestamp?.seconds || 0) > (existing.timestamp?.seconds || 0)) {
+        uniqueVotesMap.set(v.dealerCode, v);
+      }
+    });
+
+    return Array.from(uniqueVotesMap.values()).map(v => ({
       id: v.id,
       dealerCode: v.dealerCode,
       dealerName: dealerMap.get(v.dealerCode) || '未知車商',
@@ -222,11 +259,6 @@ export default function AdminPanel() {
   };
 
   const handleGoogleSheetImport = async (type: 'dealers' | 'candidates') => {
-    if (!isAuthorized) {
-      alert('請先完成 Google 授權');
-      return;
-    }
-    
     if (type === 'dealers') {
       setDealerImporting(true);
       setDealerImportStatus('idle');
@@ -395,73 +427,81 @@ export default function AdminPanel() {
   return (
     <div className="space-y-8">
       {/* Stats Overview */}
-      {!isAuthorized && (
-        <div className="bg-amber-50 border border-amber-200 p-6 rounded-2xl flex items-center gap-4 text-amber-800 shadow-sm">
-          <div className="p-3 bg-amber-100 rounded-xl">
-            <ShieldAlert size={24} />
-          </div>
-          <div>
-            <h4 className="font-bold">權限受限</h4>
-            <p className="text-sm opacity-90">請點擊上方「Google 授權」按鈕以管理員身份登入，否則將無法查看投票數據與匯入資料。</p>
-          </div>
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-        <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
-          <div className="flex items-center gap-4">
-            <div className="p-3 bg-blue-100 text-save-blue rounded-xl">
-              <BarChart3 size={24} />
-            </div>
-            <div>
-              <p className="text-slate-500 text-sm font-medium">總投票數</p>
-              <h3 className="text-2xl font-bold text-slate-800">{votes.length}</h3>
+      <div className="space-y-6">
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+            <div className="flex items-center gap-4">
+              <div className="p-3 bg-blue-100 text-save-blue rounded-xl">
+                <BarChart3 size={24} />
+              </div>
+              <div>
+                <p className="text-slate-500 text-sm font-medium">總投票數 (不重複車商)</p>
+                <h3 className="text-2xl font-bold text-slate-800">{stats.uniqueVotedCount}</h3>
+              </div>
             </div>
           </div>
-        </div>
-        <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
-          <div className="flex items-center gap-4">
-            <div className="p-3 bg-yellow-100 text-yellow-700 rounded-xl">
-              <Users size={24} />
-            </div>
-            <div>
-              <p className="text-slate-500 text-sm font-medium">候選人數</p>
-              <h3 className="text-2xl font-bold text-slate-800">{candidates.length}</h3>
+          <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+            <div className="flex items-center gap-4">
+              <div className="p-3 bg-yellow-100 text-yellow-700 rounded-xl">
+                <Users size={24} />
+              </div>
+              <div>
+                <p className="text-slate-500 text-sm font-medium">候選人數</p>
+                <h3 className="text-2xl font-bold text-slate-800">{candidates.length}</h3>
+              </div>
             </div>
           </div>
-        </div>
-        <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
-          <div className="flex items-center gap-4">
-            <div className="p-3 bg-slate-100 text-slate-600 rounded-xl">
-              <Database size={24} />
-            </div>
-            <div>
-              <p className="text-slate-500 text-sm font-medium">車商總數</p>
-              <h3 className="text-2xl font-bold text-slate-800">{dealers.length}</h3>
+          <div className="bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
+            <div className="flex items-center gap-4">
+              <div className="p-3 bg-slate-100 text-slate-600 rounded-xl">
+                <Database size={24} />
+              </div>
+              <div>
+                <p className="text-slate-500 text-sm font-medium">車商總數</p>
+                <h3 className="text-2xl font-bold text-slate-800">{dealers.length}</h3>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
       {/* Tabs Navigation */}
-      <div className="flex bg-white p-1 rounded-xl shadow-sm border border-slate-100 w-fit">
-        <button 
-          onClick={() => setActiveTab('monitor')}
-          className={`flex items-center gap-2 px-6 py-2 rounded-lg font-medium transition-all ${
-            activeTab === 'monitor' ? 'bg-save-blue text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'
-          }`}
+      <div className="flex items-center justify-between">
+        <div className="flex bg-white p-1 rounded-xl shadow-sm border border-slate-100 w-fit">
+          <button 
+            onClick={() => setActiveTab('monitor')}
+            className={`flex items-center gap-2 px-6 py-2 rounded-lg font-medium transition-all ${
+              activeTab === 'monitor' ? 'bg-save-blue text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'
+            }`}
+          >
+            <PieChartIcon size={18} />
+            數據監控
+          </button>
+          <button 
+            onClick={() => setActiveTab('import')}
+            className={`flex items-center gap-2 px-6 py-2 rounded-lg font-medium transition-all ${
+              activeTab === 'import' ? 'bg-save-blue text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'
+            }`}
+          >
+            <Upload size={18} />
+            資料匯入
+          </button>
+        </div>
+        
+        <button
+          onClick={handleManualRefresh}
+          disabled={refreshing}
+          className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-600 rounded-xl hover:bg-slate-50 transition-all text-sm font-bold shadow-sm disabled:opacity-50"
         >
-          <PieChartIcon size={18} />
-          數據監控
-        </button>
-        <button 
-          onClick={() => setActiveTab('import')}
-          className={`flex items-center gap-2 px-6 py-2 rounded-lg font-medium transition-all ${
-            activeTab === 'import' ? 'bg-save-blue text-white shadow-md' : 'text-slate-500 hover:bg-slate-50'
-          }`}
-        >
-          <Upload size={18} />
-          資料匯入
+          <Loader2 className={refreshing ? "animate-spin" : ""} size={16} />
+          <div className="flex flex-col items-start leading-none">
+            <span>{refreshing ? "同步中..." : "強制重新整理"}</span>
+            {lastUpdated && (
+              <span className="text-[9px] text-slate-400 mt-0.5 font-normal">
+                最後更新: {lastUpdated.toLocaleTimeString()}
+              </span>
+            )}
+          </div>
         </button>
       </div>
 
@@ -542,7 +582,7 @@ export default function AdminPanel() {
                   <span className="text-xs font-bold bg-blue-100 text-save-blue px-2 py-1 rounded-full">
                     共 {votedDealersList.length} 筆
                   </span>
-                  {isAuthorized && votedDealersList.length > 0 && (
+                  {votedDealersList.length > 0 && (
                     <div className="flex items-center gap-2">
                       {confirmingClear === 'votes' ? (
                         <div className="flex items-center gap-2 animate-in fade-in slide-in-from-right-2">
@@ -622,209 +662,257 @@ export default function AdminPanel() {
             exit={{ opacity: 0, x: -20 }}
             className="space-y-6"
           >
-            <div className="bg-white rounded-2xl shadow-sm border border-slate-100 p-8">
-              <div className="mb-8">
-                <h3 className="text-xl font-bold text-slate-800">雲端資料同步</h3>
-                <p className="text-slate-500 text-sm mt-1">點擊下方按鈕自動從 Google Drive 讀取並匯入最新清單</p>
-              </div>
-
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                {/* Dealers Import Card */}
-                <div className="p-6 bg-slate-50 rounded-2xl border border-slate-200 space-y-4">
-                  <div className="flex items-center gap-3 text-save-blue">
-                    <Database size={24} />
-                    <h4 className="font-bold text-lg">車商清單同步</h4>
+            {!isImportUnlocked ? (
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-100 p-8 max-w-md mx-auto">
+                <div className="text-center mb-6">
+                  <div className="inline-flex p-3 bg-blue-50 text-save-blue rounded-xl mb-4">
+                    <ShieldAlert size={32} />
                   </div>
-                  <p className="text-sm text-slate-500">自動讀取 Google 表單中的車商編號、名稱與區域資訊。</p>
-                  <div className="flex gap-2">
-                    <button 
-                      onClick={() => handleGoogleSheetImport('dealers')}
-                      disabled={dealerImporting || !isAuthorized}
-                      className="flex-1 py-3 bg-save-blue text-white rounded-xl font-bold hover:bg-save-dark-blue disabled:opacity-50 transition-all flex items-center justify-center gap-2"
-                    >
-                      {dealerImporting ? <Loader2 className="animate-spin" size={20} /> : <Upload size={20} />}
-                      上傳車商
-                    </button>
-                    {confirmingClear === 'dealers' ? (
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => handleClearData('dealers')}
+                  <h3 className="text-xl font-bold text-slate-800">匯入功能權限驗證</h3>
+                  <p className="text-slate-500 text-sm mt-1">請輸入專屬帳號密碼以解鎖匯入功能</p>
+                </div>
+                <div className="space-y-4">
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 mb-1">帳號</label>
+                    <input 
+                      type="text"
+                      value={importUsername}
+                      onChange={(e) => setImportUsername(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && (importUsername === 'SG0705' && importPassword === 'SG0705' ? setIsImportUnlocked(true) : alert('帳號或密碼錯誤'))}
+                      className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-save-blue focus:border-transparent outline-none transition-all"
+                      placeholder="請輸入帳號"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-bold text-slate-700 mb-1">密碼</label>
+                    <input 
+                      type="password"
+                      value={importPassword}
+                      onChange={(e) => setImportPassword(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && (importUsername === 'SG0705' && importPassword === 'SG0705' ? setIsImportUnlocked(true) : alert('帳號或密碼錯誤'))}
+                      className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-save-blue focus:border-transparent outline-none transition-all"
+                      placeholder="請輸入密碼"
+                    />
+                  </div>
+                  <button 
+                    onClick={() => {
+                      if (importUsername === 'SG0705' && importPassword === 'SG0705') {
+                        setIsImportUnlocked(true);
+                      } else {
+                        alert('帳號或密碼錯誤');
+                      }
+                    }}
+                    className="w-full py-3 bg-save-blue text-white rounded-xl font-bold hover:bg-save-dark-blue transition-all"
+                  >
+                    解鎖匯入功能
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-100 p-8">
+                <div className="mb-8">
+                  <h3 className="text-xl font-bold text-slate-800">雲端資料同步</h3>
+                  <p className="text-slate-500 text-sm mt-1">點擊下方按鈕自動從 Google Drive 讀取並匯入最新清單</p>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* Dealers Import Card */}
+                  <div className="p-6 bg-slate-50 rounded-2xl border border-slate-200 space-y-4">
+                    <div className="flex items-center gap-3 text-save-blue">
+                      <Database size={24} />
+                      <h4 className="font-bold text-lg">車商清單同步</h4>
+                    </div>
+                    <p className="text-sm text-slate-500">自動讀取 Google 表單中的車商編號、名稱與區域資訊。</p>
+                    <div className="flex gap-2">
+                      <button 
+                        onClick={() => handleGoogleSheetImport('dealers')}
+                        disabled={dealerImporting}
+                        className="flex-1 py-3 bg-save-blue text-white rounded-xl font-bold hover:bg-save-dark-blue disabled:opacity-50 transition-all flex items-center justify-center gap-2"
+                      >
+                        {dealerImporting ? <Loader2 className="animate-spin" size={20} /> : <Upload size={20} />}
+                        上傳車商
+                      </button>
+                      {confirmingClear === 'dealers' ? (
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => handleClearData('dealers')}
+                            disabled={clearing === 'dealers'}
+                            className="px-3 py-3 bg-red-600 text-white text-xs font-bold rounded-xl hover:bg-red-700 transition-all"
+                          >
+                            確認
+                          </button>
+                          <button
+                            onClick={() => setConfirmingClear(null)}
+                            className="px-3 py-3 bg-slate-200 text-slate-600 text-xs font-bold rounded-xl hover:bg-slate-300 transition-all"
+                          >
+                            X
+                          </button>
+                        </div>
+                      ) : (
+                        <button 
+                          onClick={() => setConfirmingClear('dealers')}
                           disabled={clearing === 'dealers'}
-                          className="px-3 py-3 bg-red-600 text-white text-xs font-bold rounded-xl hover:bg-red-700 transition-all"
+                          className="p-3 border border-red-200 text-red-600 rounded-xl hover:bg-red-50 transition-all disabled:opacity-50"
+                          title="清除所有車商"
                         >
-                          確認
+                          {clearing === 'dealers' ? <Loader2 className="animate-spin" size={20} /> : <Trash2 size={20} />}
                         </button>
-                        <button
-                          onClick={() => setConfirmingClear(null)}
-                          className="px-3 py-3 bg-slate-200 text-slate-600 text-xs font-bold rounded-xl hover:bg-slate-300 transition-all"
-                        >
-                          X
-                        </button>
+                      )}
+                    </div>
+                    
+                    {dealerImportStatus === 'success' && (
+                      <div className="p-3 bg-green-50 border border-green-100 text-green-600 rounded-xl text-xs flex items-center gap-2">
+                        <CheckCircle2 size={14} />
+                        同步成功！共 {dealerImportCount} 筆。
                       </div>
-                    ) : (
-                      <button 
-                        onClick={() => setConfirmingClear('dealers')}
-                        disabled={clearing === 'dealers' || !isAuthorized}
-                        className="p-3 border border-red-200 text-red-600 rounded-xl hover:bg-red-50 transition-all disabled:opacity-50"
-                        title="清除所有車商"
-                      >
-                        {clearing === 'dealers' ? <Loader2 className="animate-spin" size={20} /> : <Trash2 size={20} />}
-                      </button>
+                    )}
+                    {dealerImportStatus === 'error' && (
+                      <div className="p-3 bg-red-50 border border-red-100 text-red-600 rounded-xl text-xs flex items-center gap-2">
+                        <AlertCircle size={14} />
+                        同步失敗，請檢查權限。
+                      </div>
                     )}
                   </div>
-                  
-                  {dealerImportStatus === 'success' && (
-                    <div className="p-3 bg-green-50 border border-green-100 text-green-600 rounded-xl text-xs flex items-center gap-2">
-                      <CheckCircle2 size={14} />
-                      同步成功！共 {dealerImportCount} 筆。
-                    </div>
-                  )}
-                  {dealerImportStatus === 'error' && (
-                    <div className="p-3 bg-red-50 border border-red-100 text-red-600 rounded-xl text-xs flex items-center gap-2">
-                      <AlertCircle size={14} />
-                      同步失敗，請檢查權限。
-                    </div>
-                  )}
-                </div>
 
-                {/* Candidates Import Card */}
-                <div className="p-6 bg-slate-50 rounded-2xl border border-slate-200 space-y-4">
-                  <div className="flex items-center gap-3 text-save-blue">
-                    <Users size={24} />
-                    <h4 className="font-bold text-lg">候選人清單同步</h4>
-                  </div>
-                  <p className="text-sm text-slate-500">自動讀取 Google 表單中的候選人 ID、姓名與參選區域。</p>
-                  <div className="flex gap-2">
-                    <button 
-                      onClick={() => handleGoogleSheetImport('candidates')}
-                      disabled={candidateImporting || !isAuthorized}
-                      className="flex-1 py-3 bg-save-blue text-white rounded-xl font-bold hover:bg-save-dark-blue disabled:opacity-50 transition-all flex items-center justify-center gap-2"
-                    >
-                      {candidateImporting ? <Loader2 className="animate-spin" size={20} /> : <Upload size={20} />}
-                      上傳候選人
-                    </button>
-                    {confirmingClear === 'candidates' ? (
-                      <div className="flex items-center gap-2">
-                        <button
-                          onClick={() => handleClearData('candidates')}
+                  {/* Candidates Import Card */}
+                  <div className="p-6 bg-slate-50 rounded-2xl border border-slate-200 space-y-4">
+                    <div className="flex items-center gap-3 text-save-blue">
+                      <Users size={24} />
+                      <h4 className="font-bold text-lg">候選人清單同步</h4>
+                    </div>
+                    <p className="text-sm text-slate-500">自動讀取 Google 表單中的候選人 ID、姓名與參選區域。</p>
+                    <div className="flex gap-2">
+                      <button 
+                        onClick={() => handleGoogleSheetImport('candidates')}
+                        disabled={candidateImporting}
+                        className="flex-1 py-3 bg-save-blue text-white rounded-xl font-bold hover:bg-save-dark-blue disabled:opacity-50 transition-all flex items-center justify-center gap-2"
+                      >
+                        {candidateImporting ? <Loader2 className="animate-spin" size={20} /> : <Upload size={20} />}
+                        上傳候選人
+                      </button>
+                      {confirmingClear === 'candidates' ? (
+                        <div className="flex items-center gap-2">
+                          <button
+                            onClick={() => handleClearData('candidates')}
+                            disabled={clearing === 'candidates'}
+                            className="px-3 py-3 bg-red-600 text-white text-xs font-bold rounded-xl hover:bg-red-700 transition-all"
+                          >
+                            確認
+                          </button>
+                          <button
+                            onClick={() => setConfirmingClear(null)}
+                            className="px-3 py-3 bg-slate-200 text-slate-600 text-xs font-bold rounded-xl hover:bg-slate-300 transition-all"
+                          >
+                            X
+                          </button>
+                        </div>
+                      ) : (
+                        <button 
+                          onClick={() => setConfirmingClear('candidates')}
                           disabled={clearing === 'candidates'}
-                          className="px-3 py-3 bg-red-600 text-white text-xs font-bold rounded-xl hover:bg-red-700 transition-all"
+                          className="p-3 border border-red-200 text-red-600 rounded-xl hover:bg-red-50 transition-all disabled:opacity-50"
+                          title="清除所有候選人"
                         >
-                          確認
+                          {clearing === 'candidates' ? <Loader2 className="animate-spin" size={20} /> : <Trash2 size={20} />}
                         </button>
-                        <button
-                          onClick={() => setConfirmingClear(null)}
-                          className="px-3 py-3 bg-slate-200 text-slate-600 text-xs font-bold rounded-xl hover:bg-slate-300 transition-all"
-                        >
-                          X
-                        </button>
+                      )}
+                    </div>
+
+                    {candidateImportStatus === 'success' && (
+                      <div className="p-3 bg-green-50 border border-green-100 text-green-600 rounded-xl text-xs flex items-center gap-2">
+                        <CheckCircle2 size={14} />
+                        同步成功！共 {candidateImportCount} 筆。
                       </div>
-                    ) : (
-                      <button 
-                        onClick={() => setConfirmingClear('candidates')}
-                        disabled={clearing === 'candidates' || !isAuthorized}
-                        className="p-3 border border-red-200 text-red-600 rounded-xl hover:bg-red-50 transition-all disabled:opacity-50"
-                        title="清除所有候選人"
-                      >
-                        {clearing === 'candidates' ? <Loader2 className="animate-spin" size={20} /> : <Trash2 size={20} />}
-                      </button>
+                    )}
+                    {candidateImportStatus === 'error' && (
+                      <div className="p-3 bg-red-50 border border-red-100 text-red-600 rounded-xl text-xs flex items-center gap-2">
+                        <AlertCircle size={14} />
+                        同步失敗，請檢查權限。
+                      </div>
                     )}
                   </div>
-
-                  {candidateImportStatus === 'success' && (
-                    <div className="p-3 bg-green-50 border border-green-100 text-green-600 rounded-xl text-xs flex items-center gap-2">
-                      <CheckCircle2 size={14} />
-                      同步成功！共 {candidateImportCount} 筆。
-                    </div>
-                  )}
-                  {candidateImportStatus === 'error' && (
-                    <div className="p-3 bg-red-50 border border-red-100 text-red-600 rounded-xl text-xs flex items-center gap-2">
-                      <AlertCircle size={14} />
-                      同步失敗，請檢查權限。
-                    </div>
-                  )}
                 </div>
-              </div>
 
-              {/* Data Preview Section */}
-              <div className="mt-12 space-y-8">
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                  {/* Dealers List */}
-                  <div className="space-y-4">
-                    <div className="flex items-center justify-between">
-                      <h4 className="font-bold text-slate-800 flex items-center gap-2">
-                        <Database size={18} className="text-save-blue" />
-                        目前車商清單 ({dealers.length})
-                      </h4>
-                    </div>
-                    <div className="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden">
-                      <div className="max-h-[400px] overflow-y-auto">
-                        <table className="w-full text-left text-sm">
-                          <thead className="bg-slate-100 sticky top-0">
-                            <tr>
-                              <th className="px-4 py-2 font-bold text-slate-600">編號</th>
-                              <th className="px-4 py-2 font-bold text-slate-600">名稱</th>
-                              <th className="px-4 py-2 font-bold text-slate-600">區域</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-200">
-                            {dealers.map((d, i) => (
-                              <tr key={d.id} className="hover:bg-white transition-colors">
-                                <td className="px-4 py-2 font-mono text-xs">{d.dealerCode}</td>
-                                <td className="px-4 py-2">{d.name}</td>
-                                <td className="px-4 py-2 text-slate-500">{d.region}</td>
-                              </tr>
-                            ))}
-                            {dealers.length === 0 && (
+                {/* Data Preview Section */}
+                <div className="mt-12 space-y-8">
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
+                    {/* Dealers List */}
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-bold text-slate-800 flex items-center gap-2">
+                          <Database size={18} className="text-save-blue" />
+                          目前車商清單 ({dealers.length})
+                        </h4>
+                      </div>
+                      <div className="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden">
+                        <div className="max-h-[400px] overflow-y-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="bg-slate-100 sticky top-0">
                               <tr>
-                                <td colSpan={3} className="px-4 py-8 text-center text-slate-400 italic">尚無車商資料</td>
+                                <th className="px-4 py-2 font-bold text-slate-600">編號</th>
+                                <th className="px-4 py-2 font-bold text-slate-600">名稱</th>
+                                <th className="px-4 py-2 font-bold text-slate-600">區域</th>
                               </tr>
-                            )}
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200">
+                              {dealers.map((d, i) => (
+                                <tr key={d.id} className="hover:bg-white transition-colors">
+                                  <td className="px-4 py-2 font-mono text-xs">{d.dealerCode}</td>
+                                  <td className="px-4 py-2">{d.name}</td>
+                                  <td className="px-4 py-2 text-slate-500">{d.region}</td>
+                                </tr>
+                              ))}
+                              {dealers.length === 0 && (
+                                <tr>
+                                  <td colSpan={3} className="px-4 py-8 text-center text-slate-400 italic">尚無車商資料</td>
+                                </tr>
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
                     </div>
-                  </div>
 
-                  {/* Candidates List */}
-                  <div className="space-y-4">
-                    <div className="flex items-center justify-between">
-                      <h4 className="font-bold text-slate-800 flex items-center gap-2">
-                        <Users size={18} className="text-save-blue" />
-                        目前候選人清單 ({candidates.length})
-                      </h4>
-                    </div>
-                    <div className="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden">
-                      <div className="max-h-[400px] overflow-y-auto">
-                        <table className="w-full text-left text-sm">
-                          <thead className="bg-slate-100 sticky top-0">
-                            <tr>
-                              <th className="px-4 py-2 font-bold text-slate-600">區域</th>
-                              <th className="px-4 py-2 font-bold text-slate-600">候選人</th>
-                              <th className="px-4 py-2 font-bold text-slate-600">號次</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-200">
-                            {candidates.map((c, i) => (
-                              <tr key={c.id} className="hover:bg-white transition-colors">
-                                <td className="px-4 py-2 text-slate-500">{c.region}</td>
-                                <td className="px-4 py-2">{c.name}</td>
-                                <td className="px-4 py-2 font-mono text-xs">{c.candidateNo || '-'}</td>
-                              </tr>
-                            ))}
-                            {candidates.length === 0 && (
+                    {/* Candidates List */}
+                    <div className="space-y-4">
+                      <div className="flex items-center justify-between">
+                        <h4 className="font-bold text-slate-800 flex items-center gap-2">
+                          <Users size={18} className="text-save-blue" />
+                          目前候選人清單 ({candidates.length})
+                        </h4>
+                      </div>
+                      <div className="bg-slate-50 rounded-xl border border-slate-200 overflow-hidden">
+                        <div className="max-h-[400px] overflow-y-auto">
+                          <table className="w-full text-left text-sm">
+                            <thead className="bg-slate-100 sticky top-0">
                               <tr>
-                                <td colSpan={3} className="px-4 py-8 text-center text-slate-400 italic">尚無候選人資料</td>
+                                <th className="px-4 py-2 font-bold text-slate-600">區域</th>
+                                <th className="px-4 py-2 font-bold text-slate-600">候選人</th>
+                                <th className="px-4 py-2 font-bold text-slate-600">號次</th>
                               </tr>
-                            )}
-                          </tbody>
-                        </table>
+                            </thead>
+                            <tbody className="divide-y divide-slate-200">
+                              {candidates.map((c, i) => (
+                                <tr key={c.id} className="hover:bg-white transition-colors">
+                                  <td className="px-4 py-2 text-slate-500">{c.region}</td>
+                                  <td className="px-4 py-2">{c.name}</td>
+                                  <td className="px-4 py-2 font-mono text-xs">{c.candidateNo || '-'}</td>
+                                </tr>
+                              ))}
+                              {candidates.length === 0 && (
+                                <tr>
+                                  <td colSpan={3} className="px-4 py-8 text-center text-slate-400 italic">尚無候選人資料</td>
+                                </tr>
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
-            </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
